@@ -341,17 +341,18 @@ class MeritToast(QWidget):
 class AgentAvatarButton(QPushButton):
     """38px 木鱼：没有外圈，按下就左右抖动两下并弹「功德 +1」。
 
-    连点 20 次会发出 ``easter_egg``，由胶囊决定要不要打开隐藏小游戏。
-    间隔超过 1.2 秒就算断掉，避免把一天里的零散点击累加进去。
+    ``tap_completed`` 表示一组快速敲击结束；间隔超过 1.2 秒就算断掉，
+    避免把一天里的零散点击累加进去。
     """
 
-    easter_egg = Signal()
+    tap_completed = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._last_tick = time.monotonic()
         self._click_streak = 0
         self._streak_at = 0.0
+        self._tap_sequence_enabled = True
         self._alert = False
         self._press = 0.0
         self._jiggle_start = 0.0
@@ -378,6 +379,11 @@ class AgentAvatarButton(QPushButton):
         self.update()
 
     def _on_click(self) -> None:
+        if not self._tap_sequence_enabled:
+            # 竖排胶囊只保留敲木鱼本身，不累计快速点击
+            self._start_jiggle()
+            self._touch_merit()
+            return
         now = time.monotonic()
         if now - self._streak_at <= 1.2:
             self._click_streak += 1
@@ -386,10 +392,15 @@ class AgentAvatarButton(QPushButton):
         self._streak_at = now
         if self._click_streak >= 20:
             self._click_streak = 0
-            self.easter_egg.emit()
+            self.tap_completed.emit()
             return
         self._start_jiggle()
         self._touch_merit()
+
+    def set_tap_sequence_enabled(self, enabled: bool) -> None:
+        """竖排时不累计快速点击，切回横排后重新从零开始。"""
+        self._tap_sequence_enabled = bool(enabled)
+        self._click_streak = 0
 
     def _start_jiggle(self) -> None:
         self._jiggle_start = time.monotonic()

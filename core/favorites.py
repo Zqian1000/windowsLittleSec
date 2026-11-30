@@ -5,17 +5,21 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from core import config
 
 MAX_NAME = 40
 MAX_URL = 2048
+
+_HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 DEFAULT_SITES = (
     ("豆包", "https://www.doubao.com"),
@@ -67,11 +71,45 @@ class Website:
         return text if len(text) <= 44 else text[:41] + "…"
 
 
+def _normalize_host(host: str) -> str:
+    """校验并规范化主机名；IP、localhost 和正常域名才放行。"""
+    host = str(host or "").strip().rstrip(".").lower()
+    if not host:
+        raise ValueError("网址格式不正确")
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    if host == "localhost":
+        return host
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError("网址格式不正确") from exc
+    labels = host.split(".")
+    if len(labels) < 2:
+        raise ValueError("请输入完整域名，例如 https://example.com")
+    for label in labels:
+        if not label or len(label) > 63 or not _HOST_LABEL.match(label):
+            raise ValueError("网址格式不正确")
+    tld = labels[-1]
+    if not (tld.isalpha() and len(tld) >= 2) and not tld.startswith("xn--"):
+        raise ValueError("请输入有效域名，例如 https://example.com")
+    return host
+
+
 def normalize_url(raw: str) -> str:
-    """只接受 http/https；没写协议时默认 https。"""
+    """只接受完整的 http/https 地址；没写协议时默认 https。
+
+    拒绝纯数字、单段主机名、空主机、账号密码、非法端口和带空格的地址；
+    localhost、IPv4、IPv6 保留，方便收藏本机或内网服务。
+    """
     text = str(raw or "").strip()
     if not text:
         raise ValueError("网址不能为空")
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ValueError("网址不能包含空格或控制字符")
     if "://" in text:
         scheme = text.split("://", 1)[0].lower()
         if scheme not in ("http", "https"):
@@ -86,16 +124,24 @@ def normalize_url(raw: str) -> str:
     parsed = urlparse(text)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError("只支持 http/https 网址")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("网址不能带账号或密码")
     try:
-        host = parsed.hostname
-        parsed.port  # 端口非法（如 javascript:alert(1)）会在这里抛 ValueError
+        host = _normalize_host(parsed.hostname or "")
+        port = parsed.port
     except ValueError as exc:
         raise ValueError("网址格式不正确") from exc
-    if not host or any(ch in host for ch in " /\\()[]{}<>\"'`"):
-        raise ValueError("网址格式不正确")
-    if len(text) > MAX_URL:
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("端口格式不正确")
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host + (f":{port}" if port is not None else "")
+    normalized = urlunparse(
+        (parsed.scheme.lower(), netloc, parsed.path, parsed.params,
+         parsed.query, parsed.fragment))
+    if len(normalized) > MAX_URL:
         raise ValueError("网址太长")
-    return text
+    return normalized
 
 
 def host_label(url: str) -> str:

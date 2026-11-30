@@ -13,7 +13,8 @@ from PySide6.QtGui import (
     QPainterPath, QDesktopServices,
 )
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QHBoxLayout, QVBoxLayout, QPushButton, QApplication,
+    QWidget, QLabel, QHBoxLayout, QVBoxLayout, QBoxLayout, QGridLayout,
+    QPushButton, QApplication,
     QStackedWidget, QSizePolicy, QLayout,
 )
 
@@ -49,12 +50,53 @@ def _dbg(msg: str) -> None:
         pass
 
 
+EDGE_TOP = "top"
+EDGE_LEFT = "left"
+EDGE_RIGHT = "right"
+EDGE_SENSE = 32
+
+
+def dock_edge_at(rect: QRect, screen: QRect, tolerance: int = EDGE_SENSE) -> str | None:
+    """窗口贴在屏幕哪条边：上 / 左 / 右；都没贴上返回 None。
+
+    用绝对距离比较，允许窗口被拖出屏幕一部分；同时贴住两条边时取更近的一条。
+    只认上、左、右，底边不参与，避免胶囊停到任务栏附近时误收。
+    """
+    candidates = []
+    if rect.top() <= screen.top() + tolerance:
+        candidates.append((abs(rect.top() - screen.top()), EDGE_TOP))
+    if rect.left() <= screen.left() + tolerance:
+        candidates.append((abs(rect.left() - screen.left()), EDGE_LEFT))
+    if rect.right() >= screen.right() - tolerance:
+        candidates.append((abs(rect.right() - screen.right()), EDGE_RIGHT))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[0])[1]
+
+
+def edge_reveal_at(edge: str | None, screen: QRect, visible: QRect,
+                   cursor: QPoint, thickness: int = 26,
+                   slack: int = 60) -> bool:
+    """鼠标是否落在可把胶囊唤出的边缘感应区。"""
+    if edge == EDGE_TOP:
+        return (cursor.y() <= screen.top() + thickness
+                and visible.left() - 80 <= cursor.x() <= visible.right() + 80)
+    if edge == EDGE_LEFT:
+        return (cursor.x() <= screen.left() + thickness
+                and visible.top() - slack <= cursor.y() <= visible.bottom() + slack)
+    if edge == EDGE_RIGHT:
+        return (cursor.x() >= screen.right() - thickness
+                and visible.top() - slack <= cursor.y() <= visible.bottom() + slack)
+    return False
+
+
 class IslandBar(QWidget):
     def __init__(self, cfg: dict, media: MediaController, parent=None) -> None:
         super().__init__(parent)
         self.cfg = cfg
         self.media = media
         self.expanded = False
+        self._vertical = False           # 贴左/右边时胶囊竖排
         self._drag_pos: QPoint | None = None
         self._press_pos: QPoint | None = None
         self._moved = False
@@ -100,7 +142,7 @@ class IslandBar(QWidget):
         self.snip = None
         self.reminder_center = None
         self._visible_before_snip = True
-        self._runner = None              # 连点 20 次打开的隐藏跑酷窗
+        self._runner = None              # 横向扩展窗口
         self._runner_was_visible = False
 
         # 所有工具浮层共用一套"点到别处就收"的规则，见 popup_guard.py
@@ -109,6 +151,7 @@ class IslandBar(QWidget):
         # 靠边隐藏状态
         self._anchor: QPoint | None = None
         self._auto_hidden = False
+        self._hidden_edge: str | None = None
         self._leave_t: float | None = time.monotonic() + 1.2
         self._keep_out_until = 0.0        # 刚滑出来时多留一会儿，别让用户追不上
         self._anim: QPropertyAnimation | None = None
@@ -216,13 +259,14 @@ class IslandBar(QWidget):
 
     def _build_collapsed(self) -> QWidget:
         w = QWidget()
-        row = QHBoxLayout(w)
-        row.setContentsMargins(14, 10, 16, 10)
-        row.setSpacing(12)
+        self._coll_row = QBoxLayout(QBoxLayout.LeftToRight, w)
+        self._coll_row.setContentsMargins(14, 10, 16, 10)
+        self._coll_row.setSpacing(12)
 
         # 胶囊上的工具：具体显示哪几个由工具箱里勾选决定，齿轮永远在
-        tool_row = QHBoxLayout()
-        tool_row.setSpacing(3)
+        self._coll_tool_layout = QBoxLayout(QBoxLayout.LeftToRight)
+        self._coll_tool_layout.setContentsMargins(0, 0, 0, 0)
+        self._coll_tool_layout.setSpacing(3)
         self.btn_clip = GlyphButton("clip", "剪贴板历史", "剪贴板历史")
         self.btn_snip = GlyphButton("snip", "区域截图", "区域截图")
         self.btn_bell = GlyphButton("bell", "新建提醒", "新建提醒")
@@ -257,28 +301,30 @@ class IslandBar(QWidget):
         self.btn_clerk.clicked.connect(self.open_clerk)
         for key in ("clip", "snip", "bell", "list", "fav", "bejson", "excel",
                     "proj", "incident", "clerk"):
-            tool_row.addWidget(self._tool_buttons[key])
+            self._coll_tool_layout.addWidget(self._tool_buttons[key])
         for btn in self._tool_buttons.values():
             btn.hovered.connect(self._show_tool_hover)
             btn.pressed.connect(self._hide_tool_hover)
-        row.addLayout(tool_row)
+        self._coll_row.addLayout(self._coll_tool_layout)
 
         self.coll_time = QLabel("--:--")
         self.coll_time.setStyleSheet(f"color:{TEXT}; font-size:19px; font-weight:600;")
-        row.addWidget(self.coll_time)
+        self.coll_time.setAlignment(Qt.AlignCenter)
+        self._coll_row.addWidget(self.coll_time)
 
         # 桌面小伙伴功能暂停：这里先放一个木鱼占位，
         # 不接照片、不生成小人；后续接入用户自有模型时再替换。
         self.btn_agent = AgentAvatarButton()
         self.btn_agent.setToolTip("点一下敲木鱼：功德 +1")
-        self.btn_agent.easter_egg.connect(self.open_runner)
-        row.addWidget(self.btn_agent)
+        self.btn_agent.tap_completed.connect(self.open_runner)
+        self._coll_row.addWidget(self.btn_agent)
 
-        row.addStretch(1)
+        self._coll_row.addStretch(1)
 
-        self.coll_icons = QHBoxLayout()
-        self.coll_icons.setSpacing(8)
-        row.addLayout(self.coll_icons)
+        self._coll_clients = QBoxLayout(QBoxLayout.LeftToRight)
+        self._coll_clients.setContentsMargins(0, 0, 0, 0)
+        self._coll_clients.setSpacing(8)
+        self._coll_row.addLayout(self._coll_clients)
         return w
 
     def _build_expanded(self) -> QWidget:
@@ -298,8 +344,9 @@ class IslandBar(QWidget):
         header.addWidget(self.exp_time)
         col.addLayout(header)
 
-        body = QHBoxLayout()
-        body.setSpacing(12)
+        self._exp_body = QBoxLayout(QBoxLayout.LeftToRight)
+        self._exp_body.setSpacing(12)
+        body = self._exp_body
 
         # 音乐面板：歌名在上、封面居中、控制键在下（竖排，避免左侧留大片空白）
         music_box = QVBoxLayout()
@@ -348,6 +395,7 @@ class IslandBar(QWidget):
             "border-bottom-left-radius:12px;border-bottom-right-radius:12px;}")
         self.transport.setGeometry(0, self.cover_label.height() - 38,
                                    self.cover_label.width(), 38)
+        self._cover_side = 138
         controls = QHBoxLayout(self.transport)
         controls.setContentsMargins(8, 2, 8, 2)
         controls.setSpacing(4)
@@ -382,6 +430,16 @@ class IslandBar(QWidget):
         self._exp_chip_style = chip
         self._exp_tools_layout = tools
 
+        # 工具按钮放在一个网格里：横排时一行，贴左右变竖排时两列
+        tools_host = QWidget()
+        tools_host.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self._exp_tools_host = tools_host
+        self._exp_tools_grid = QGridLayout(tools_host)
+        self._exp_tools_grid.setContentsMargins(0, 0, 0, 0)
+        self._exp_tools_grid.setHorizontalSpacing(6)
+        self._exp_tools_grid.setVerticalSpacing(6)
+        tools.addWidget(tools_host, 1)
+
         self.btn_exp_toolbox = QPushButton("工具箱")
         self.btn_exp_toolbox.setFixedHeight(24)
         self.btn_exp_toolbox.setCursor(Qt.PointingHandCursor)
@@ -391,7 +449,7 @@ class IslandBar(QWidget):
             "QPushButton:hover{background:#3a9bff;}")
         self.btn_exp_toolbox.setToolTip("勾选胶囊上显示哪些工具按钮")
         self.btn_exp_toolbox.clicked.connect(self.open_toolbox)
-        tools.addWidget(self.btn_exp_toolbox)
+        self._exp_tool_buttons: list[QPushButton] = [self.btn_exp_toolbox]
 
         # key → (按钮文案, 提示, 回调)
         spec = {
@@ -416,9 +474,8 @@ class IslandBar(QWidget):
             b.setStyleSheet(chip)
             b.setToolTip(tip)
             b.clicked.connect(handler)
-            tools.addWidget(b)
+            self._exp_tool_buttons.append(b)
             self._exp_chips[key] = b
-        tools.addStretch(1)
         self.snip_hint = QLabel("")
         self.snip_hint.setStyleSheet(f"color:{SUBTEXT}; font-size:10px;")
         tools.addWidget(self.snip_hint)
@@ -431,6 +488,111 @@ class IslandBar(QWidget):
         screen = self.screen().availableGeometry()
         x = screen.center().x() - self.width() // 2
         self.move(x, screen.top() + 8)
+
+    # ---------- 横排 / 竖排 ----------
+    def _apply_cover_side(self, side: int) -> None:
+        """展开面板的封面尺寸随横/竖排切换，控制键仍压在封面底部。"""
+        if getattr(self, "_cover_side", side) == side:
+            return
+        self._cover_side = side
+        self.cover_label.setFixedSize(side, side)
+        self.transport.setGeometry(0, side - 38, side, 38)
+        # 尺寸变了要按新边长重新裁一次封面，否则会模糊或被拉伸
+        self._cover_key = ""
+        self._apply_cover(self.media.get_state())
+
+    def _layout_exp_tools(self) -> None:
+        """展开面板工具条：横排一行，竖排两列；只排当前可见的工具。"""
+        grid = getattr(self, "_exp_tools_grid", None)
+        if grid is None:
+            return
+        while grid.count():
+            grid.takeAt(0)
+        selected = self._selected_tools[:self.EXPANDED_TOOL_LIMIT]
+        visible = [self.btn_exp_toolbox] + [
+            self._exp_chips[k] for k in selected if k in self._exp_chips]
+        columns = 2 if self._vertical else max(1, len(visible))
+        for idx, btn in enumerate(visible):
+            row, col = divmod(idx, columns)
+            btn.setSizePolicy(
+                QSizePolicy.Expanding if self._vertical else QSizePolicy.Minimum,
+                QSizePolicy.Fixed)
+            grid.addWidget(btn, row, col)
+        for col in range(grid.columnCount()):
+            grid.setColumnStretch(col, 1 if self._vertical and col < columns else 0)
+
+    def _apply_orientation_layout(self) -> None:
+        """切换横排/竖排的布局方向；按钮还是同一批，只换排法，不重建控件。"""
+        vertical = self._vertical
+        self._coll_row.setDirection(
+            QBoxLayout.TopToBottom if vertical else QBoxLayout.LeftToRight)
+        self._coll_tool_layout.setDirection(
+            QBoxLayout.TopToBottom if vertical else QBoxLayout.LeftToRight)
+        self._coll_clients.setDirection(
+            QBoxLayout.TopToBottom if vertical else QBoxLayout.LeftToRight)
+        self._exp_body.setDirection(
+            QBoxLayout.TopToBottom if vertical else QBoxLayout.LeftToRight)
+        self._exp_body.setStretch(0, 0 if vertical else 6)
+        self._exp_body.setStretch(1, 1 if vertical else 6)
+        if vertical:
+            self._coll_row.setContentsMargins(10, 14, 10, 16)
+            self._coll_row.setSpacing(8)
+            self._coll_tool_layout.setSpacing(4)
+            self._coll_clients.setSpacing(6)
+            self.coll_time.setStyleSheet(
+                f"color:{TEXT}; font-size:16px; font-weight:600;")
+        else:
+            self._coll_row.setContentsMargins(14, 10, 16, 10)
+            self._coll_row.setSpacing(12)
+            self._coll_tool_layout.setSpacing(3)
+            self._coll_clients.setSpacing(8)
+            self.coll_time.setStyleSheet(
+                f"color:{TEXT}; font-size:19px; font-weight:600;")
+        self._layout_exp_tools()
+        self._apply_cover_side(128 if vertical else 138)
+        for btn in self._tool_buttons.values():
+            btn.set_vertical(vertical)
+        self.btn_agent.set_tap_sequence_enabled(not vertical)
+        self.btn_agent.setToolTip("点一下敲木鱼：功德 +1")
+
+    def _edge_position(self, edge: str | None, w: int, h: int,
+                       center: QPoint) -> QPoint:
+        """换方向/换尺寸后，按贴边关系算出新的左上角，并保证整块在屏幕内。"""
+        geo = self._screen_geo()
+        if edge == EDGE_LEFT:
+            x, y = geo.left(), center.y() - h // 2
+        elif edge == EDGE_RIGHT:
+            x, y = geo.right() - w + 1, center.y() - h // 2
+        elif edge == EDGE_TOP:
+            x, y = center.x() - w // 2, geo.top() + 8
+        else:
+            x, y = center.x() - w // 2, center.y() - h // 2
+        x = max(geo.left(), min(x, geo.right() - w + 1))
+        min_y = geo.top() + (8 if edge == EDGE_TOP else 0)
+        y = max(min_y, min(y, max(min_y, geo.bottom() - h + 1)))
+        return QPoint(x, y)
+
+    def _sync_orientation_to_pos(self) -> str | None:
+        """松手后按落点决定方向：贴左/右边竖排，贴上边或自由悬浮横排。"""
+        geo = self._screen_geo()
+        edge = dock_edge_at(QRect(self.pos(), self.size()), geo)
+        vertical = edge in (EDGE_LEFT, EDGE_RIGHT)
+        if vertical == self._vertical:
+            return edge
+        center = self.frameGeometry().center()
+        self._vertical = vertical
+        self._apply_orientation_layout()
+        if self.expanded:
+            w, h = self._expanded_size()
+        else:
+            w, h = self._collapsed_size()
+        self._force_size(w, h)
+        target = self._edge_position(edge, w, h, center)
+        self.move(target)
+        self._anchor = QPoint(target)
+        self._reflow_popups()
+        return edge
+
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -448,6 +610,8 @@ class IslandBar(QWidget):
             self._stop_slide()
             if self._auto_hidden:
                 self._auto_hidden = False
+                self._hidden_edge = None
+                self.setWindowOpacity(1.0)
                 self.move(self._visible_target())
             self._press_pos = event.globalPosition().toPoint()
             self._drag_pos = self._press_pos - self.frameGeometry().topLeft()
@@ -489,9 +653,11 @@ class IslandBar(QWidget):
                 self.toggle()
                 event.accept()
                 return
-            # 拖动后把当前位置记为新的停靠点；并给 1 秒缓冲，
-            # 别刚松手鼠标往外一挪就立刻被吸回屏幕顶。
-            self._anchor = self.pos()
+            # 拖动后把当前位置记为新的停靠点；贴到边缘就顺手对齐，
+            # 并给 1 秒缓冲，别刚松手鼠标往外一挪就立刻被吸回去。
+            self._sync_orientation_to_pos()
+            self._anchor = self._snapped_anchor()
+            self.move(self._anchor)
             self._drag_pos = None
             self._leave_t = None
             self._drag_grace_until = time.monotonic() + 1.0
@@ -512,9 +678,15 @@ class IslandBar(QWidget):
         return scr.availableGeometry()
 
     def _visible_target(self) -> QPoint:
+        geo = self._screen_geo()
+        edge = self._hidden_edge if self._auto_hidden else None
         if self._anchor is not None:
+            if edge == EDGE_LEFT:
+                return QPoint(geo.left(), self._anchor.y())
+            if edge == EDGE_RIGHT:
+                return QPoint(geo.right() - self.width() + 1, self._anchor.y())
             return QPoint(self._anchor)
-        return QPoint(self.x(), self._screen_geo().top() + 8)
+        return QPoint(self.x(), geo.top() + 8)
 
     def visible_rect(self) -> QRect:
         """胶囊“该出现”的矩形，不受靠边隐藏动画影响。
@@ -525,27 +697,75 @@ class IslandBar(QWidget):
         """
         return QRect(self._visible_target(), self.size())
 
-    def _near_top_edge(self) -> bool:
-        """只有停在上沿附近才允许"靠边隐藏"。
+    def _snapped_anchor(self) -> QPoint:
+        """松手时把贴边的方向对齐：上边留 8px，左右边贴齐屏幕。
 
-        用户把胶囊拖到屏幕中间/下方，是想让它留在那儿；如果还按原来的
-        逻辑在鼠标离开后收回屏幕顶，就会表现为"怎么拖都拖不上去/一追就缩"。
-        这里用 32px 的感应带，拖出这条带就不再自动收。
+        横向和纵向分别判断，拖到左上/右上角时也能把整条拉回屏幕内；
+        没贴任何边的自由悬浮位置保持原样。
         """
-        anchor_y = self._anchor.y() if self._anchor is not None else self.y()
-        return anchor_y <= self._screen_geo().top() + 32
+        geo = self._screen_geo()
+        pos = self.pos()
+        x, y = pos.x(), pos.y()
+        if pos.y() <= geo.top() + EDGE_SENSE:
+            y = geo.top() + 8
+        if pos.x() <= geo.left() + EDGE_SENSE:
+            x = geo.left()
+        elif pos.x() + self.width() >= geo.right() - EDGE_SENSE:
+            x = geo.right() - self.width() + 1
+        return QPoint(x, y)
 
-    def _slide_to(self, target: QPoint) -> None:
-        if self.pos() == target:
+    def _dock_rect(self) -> QRect:
+        point = self._anchor if self._anchor is not None else self.pos()
+        return QRect(point, self.size())
+
+    def _dock_edge(self) -> str | None:
+        return dock_edge_at(self._dock_rect(), self._screen_geo())
+
+    def _reposition_after_resize(self, edge: str | None,
+                                 width: int) -> None:
+        """变宽/变窄后保持贴边关系：左边贴左、右边贴右，藏起来的只要记住锚点。"""
+        geo = self._screen_geo()
+        h = self.height()
+        max_y = max(geo.top(), geo.bottom() - h + 1)
+        if self._auto_hidden:
+            if self._anchor is not None:
+                if edge == EDGE_LEFT:
+                    self._anchor.setX(geo.left())
+                elif edge == EDGE_RIGHT:
+                    self._anchor.setX(geo.right() - width + 1)
+                self._anchor.setY(max(geo.top(), min(self._anchor.y(), max_y)))
             return
-        if self._anim is not None:
-            self._anim.stop()
-        anim = QPropertyAnimation(self, b"pos", self)
-        anim.setDuration(170)
+        if edge == EDGE_LEFT:
+            x = geo.left()
+        elif edge == EDGE_RIGHT:
+            x = geo.right() - width + 1
+        else:
+            return
+        y = max(geo.top(), min(self.y(), max_y))
+        self.move(x, y)
+        if self._anchor is not None:
+            self._anchor = QPoint(x, y)
+
+    def _fade_to(self, end: float, done=None) -> None:
+        """淡入/淡出窗口；不靠移出屏幕来隐藏，多屏时不会跑到隔壁显示器。"""
+        self._stop_slide()
+        start = float(self.windowOpacity())
+        if abs(start - end) < 0.01:
+            if done is not None:
+                done()
+            return
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(150)
         anim.setEasingCurve(QEasingCurve.OutCubic)
-        anim.setStartValue(self.pos())
-        anim.setEndValue(target)
-        anim.finished.connect(lambda: setattr(self, "_anim", None))
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+
+        def finish() -> None:
+            self._anim = None
+            if done is not None:
+                done()
+
+        anim.finished.connect(finish)
         anim.start()
         self._anim = anim
 
@@ -562,19 +782,29 @@ class IslandBar(QWidget):
             return
         self._auto_hidden = False
         self._keep_out_until = time.monotonic() + 1.5
+        self.setWindowOpacity(0.0)
         self.show()
-        self._slide_to(self._visible_target())
+        self.move(self._visible_target())
+        self._hidden_edge = None
+        self.raise_()
+        self._fade_to(1.0)
 
     def _hide_to_edge(self) -> None:
-        if self._auto_hidden or not self._near_top_edge():
+        edge = self._dock_edge()
+        if self._auto_hidden or edge is None:
             return
         self._hide_tool_hover()
         self._auto_hidden = True
-        geo = self._screen_geo()
-        self._slide_to(QPoint(self.x(), geo.top() - self.height()))
+        self._hidden_edge = edge
+
+        def finish() -> None:
+            if self._auto_hidden:
+                self.hide()
+
+        self._fade_to(0.0, finish)
 
     def _edge_tick(self) -> None:
-        # 彩蛋跑酷开着：胶囊已经藏起来，别让贴顶唤出把它重新盖到游戏上面
+        # 小游戏开着：胶囊已经藏起来，别让贴边唤出把它重新盖到游戏上面
         if self._runner is not None:
             self._leave_t = None
             return
@@ -587,7 +817,10 @@ class IslandBar(QWidget):
         if self._drag_pos is not None:
             self._leave_t = None
             if self._auto_hidden:
+                self._stop_slide()
                 self._auto_hidden = False
+                self._hidden_edge = None
+                self.setWindowOpacity(1.0)
                 self.move(self._visible_target())
             return
         # 刚拖完 / 刚滑出来：先别吸回，给用户把鼠标移过去的余地
@@ -609,14 +842,15 @@ class IslandBar(QWidget):
         if not self.cfg.get("edge_hide", True):
             self._show_from_edge()
             return
-        # 还有没读的消息：一直露在外面闪，别自己缩回屏幕顶
+        # 还有没读的消息：一直露在外面闪，别自己缩回屏幕边缘
         if self._blink_keys:
             self._leave_t = None
             self._show_from_edge()
             return
 
-        # 已经拖离顶边感应带：就当普通悬浮窗留在原地，不再自动吸回屏幕顶
-        if not self._near_top_edge():
+        # 已经拖离上/左/右边感应带：就当普通悬浮窗留在原地，不再自动吸回
+        edge = self._hidden_edge if self._auto_hidden else self._dock_edge()
+        if edge is None:
             self._leave_t = None
             return
 
@@ -626,12 +860,8 @@ class IslandBar(QWidget):
             self._show_from_edge()
             return
 
-        # 顶边感应带：鼠标贴到时间条上方的一小条就唤出
-        geo = self._screen_geo()
-        center_x = self.x() + self.width() // 2
-        near_top = cursor.y() <= geo.top() + 26
-        near_x = abs(cursor.x() - center_x) <= self.width() // 2 + 80
-        if near_top and near_x:
+        # 上/左/右边感应带：鼠标贴近对应边缘、且落在胶囊所在的那一段就唤出
+        if edge_reveal_at(edge, self._screen_geo(), self.visible_rect(), cursor):
             self._leave_t = None
             self._show_from_edge()
             return
@@ -709,15 +939,27 @@ class IslandBar(QWidget):
         im_h = n * 32 + max(0, n - 1) * 6
         players = self.player_list.count()
         player_h = players * 26 + max(0, players - 1) * 4
+        side = self._cover_side
         if self._has_music:
             label_h = self._music_label_h()
             artist_h = 15 if self.artist_label.text() else 0
-            # 歌名+3+歌手+3+2+3+封面138
-            left_h = label_h + artist_h + 3 + 3 + 2 + 3 + 138
+            music_h = label_h + artist_h + 11 + side
         else:
-            # 没在放歌：左边只有播放器列表（或一行"无音乐播放器"），不按封面高度硬撑
-            left_h = player_h if players else 18
-        h = max(88 + left_h, 88 + max(im_h, 18))   # 88 = 原 54 + 工具条 34
+            music_h = player_h if players else 18
+
+        if self._vertical:
+            # 竖排展开：封面、标题、账号、工具从上往下叠，宽度固定为一列面板
+            body_h = music_h + 12 + max(im_h, 18)
+            visible_tools = 1 + min(self.EXPANDED_TOOL_LIMIT,
+                                    len(self._selected_tools))
+            rows = (visible_tools + 1) // 2          # 两列排工具
+            tools_h = rows * 24 + max(0, rows - 1) * 6
+            h = 24 + 26 + 20 + body_h + tools_h      # 上下留白 + 标题 + 两处间距
+            geo = self._screen_geo()
+            return min(336, max(260, geo.width() - 16)), max(
+                200, min(geo.height() - 16, h))
+
+        h = max(88 + music_h, 88 + max(im_h, 18))   # 88 = 原 54 + 工具条 34
         return 440, max(120, min(380, h))
 
     def _sync_expanded_size(self) -> None:
@@ -726,20 +968,36 @@ class IslandBar(QWidget):
             return
         w, h = self._expanded_size()
         if (w, h) != (self.width(), self.height()):
+            edge = self._hidden_edge if self._auto_hidden else self._dock_edge()
+            center = self.frameGeometry().center()
             self._force_size(w, h)
+            if self._vertical:
+                target = self._edge_position(edge, w, h, center)
+                self.move(target)
+                self._anchor = QPoint(target)
+            else:
+                self._reposition_after_resize(edge, w)
             QTimer.singleShot(0, self._reflow_popups)
 
     def toggle(self) -> None:
         self.expanded = not self.expanded
         _dbg(f"toggle -> expanded={self.expanded}")
         self._last_active = time.monotonic()
+        edge = self._hidden_edge if self._auto_hidden else self._dock_edge()
+        center = self.frameGeometry().center()
         if self.expanded:
             self.stack.setCurrentWidget(self.expanded_page)
             w, h = self._expanded_size()
         else:
             self.stack.setCurrentWidget(self.collapsed)
-            w, h = self._collapsed_width(), 56
+            w, h = self._collapsed_size()
         self._force_size(w, h)
+        if self._vertical:
+            target = self._edge_position(edge, w, h, center)
+            self.move(target)
+            self._anchor = QPoint(target)
+        else:
+            self._reposition_after_resize(edge, w)
         self.refresh_poll()
         QTimer.singleShot(0, self._reflow_popups)
 
@@ -812,11 +1070,14 @@ class IslandBar(QWidget):
             self.toolbox.close_panel()
 
     def open_runner(self) -> None:
-        """木鱼头像连点 20 次的彩蛋：在原位开一条木鱼跑酷。
+        """在当前胶囊位置打开同宽的木鱼窗口。
 
         宽度取当前胶囊宽度，高度约为胶囊的八成；打开时把胶囊藏起来，视觉上
-        就是胶囊变成了一条小游戏。再点一次头像 / Esc 退出后恢复。
+        就是胶囊变成了一条横向窗口。再点一次头像 / Esc 退出后恢复。
         """
+        # 竖排胶囊不响应这个入口
+        if self._vertical:
+            return
         if self._runner is not None:
             try:
                 self._runner.close()
@@ -1062,7 +1323,7 @@ class IslandBar(QWidget):
         self._im_signature = sig
 
         # 收起态：每个客户端一个图标（有账号才显示）
-        self._clear_layout(self.coll_icons)
+        self._clear_layout(self._coll_clients)
         self.coll_buttons = {}
         present = {a.client_key for a in self._im_accounts}
         for key in ("wechat", "qq", "wecom", "feishu", "dingtalk"):
@@ -1070,7 +1331,7 @@ class IslandBar(QWidget):
                 btn = ContactButton(key, next(
                     c.name for c in im.CLIENTS if c.key == key))
                 btn.clicked.connect(lambda _=False, k=key: self._focus_by_client(k))
-                self.coll_icons.addWidget(btn)
+                self._coll_clients.addWidget(btn)
                 self.coll_buttons[key] = btn
 
         # 展开态：逐条列出多开账号
@@ -1117,7 +1378,7 @@ class IslandBar(QWidget):
         self._apply_blink()          # 图标刚重建，把闪烁状态重新套上去
         self._apply_collapsed_size()
         if self.expanded:
-            self._force_size(*self._expanded_size())
+            self._sync_expanded_size()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -1142,20 +1403,32 @@ class IslandBar(QWidget):
             total += 12 + clients
         return max(250, min(560, total))
 
+    def _collapsed_size(self) -> tuple[int, int]:
+        """收起态尺寸：横排是一条短胶囊，贴左/右时是一条竖着的细长胶囊。"""
+        if not self._vertical:
+            return self._collapsed_width(), 56
+        tool_n = len(self._selected_tools)
+        tools_h = tool_n * 24 + max(0, tool_n - 1) * 4
+        client_n = len(self.coll_buttons)
+        clients_h = client_n * 30 + max(0, client_n - 1) * 6
+        # 上下留白 14+16，四个块间距 4×8；中间 stretch 只吃剩余空间
+        total_h = 30 + tools_h + 24 + 38 + clients_h + 32
+        geo = self._screen_geo()
+        h = max(120, min(geo.height() - 16, total_h))
+        return 68, h
+
     def _apply_collapsed_size(self) -> None:
         if self.expanded:
             return
-        w = self._collapsed_width()
-        if w != self.width() or self.height() != 56:
-            center = self._screen_geo().center().x()
-            self._force_size(w, 56)
-            if self._anchor is not None:
-                self.move(self._anchor.x(), self._anchor.y())
-            elif self._auto_hidden:
-                # 缩在屏幕顶的时候改宽度，别顺手把它弹出来
-                self.move(center - w // 2, self.y())
+        w, h = self._collapsed_size()
+        if w != self.width() or h != self.height():
+            edge = self._hidden_edge if self._auto_hidden else self._dock_edge()
+            self._force_size(w, h)
+            if self._anchor is not None or self._auto_hidden:
+                self._reposition_after_resize(edge, w)
             else:
-                self.move(center - w // 2, self._screen_geo().top() + 8)
+                self.move(self._screen_geo().center().x() - w // 2,
+                          self._screen_geo().top() + 8)
             return
         # 尺寸没变也要把位置摆正：靠边隐藏动画结束后偶尔会停在半空
         if (self._anchor is None and self._drag_pos is None
@@ -1358,7 +1631,11 @@ class IslandBar(QWidget):
             return
         if self._hover_tip is None:
             self._hover_tip = HoverTip()
-        self._hover_tip.show_text(name, anchor)
+        side = "center"
+        if self._vertical:
+            # 竖排时提示放图标旁边；右贴边就向左展开，免得跑出屏幕
+            side = "left" if self._dock_edge() == EDGE_RIGHT else "right"
+        self._hover_tip.show_text(name, anchor, side)
 
     def _hide_tool_hover(self) -> None:
         if self._hover_tip is not None:
@@ -1446,6 +1723,7 @@ class IslandBar(QWidget):
         expanded = self._selected_tools[:self.EXPANDED_TOOL_LIMIT]
         for key, btn in getattr(self, "_exp_chips", {}).items():
             btn.setVisible(key in expanded)
+        self._layout_exp_tools()
 
     def _hide_tool_popup(self, key: str) -> None:
         """某个工具被取消勾选：顺手把它开着的浮层收掉，别留孤儿窗口。"""
@@ -1595,7 +1873,7 @@ class IslandBar(QWidget):
                 self._blink_keys.discard(key)
                 changed = True
 
-        # 有未读期间不许自己缩回屏幕顶，直到消息被读掉
+        # 有未读期间不许自己缩回屏幕边缘，直到消息被读掉
         if any(now.values()):
             self._leave_t = None
 

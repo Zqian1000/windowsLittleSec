@@ -1,6 +1,5 @@
-"""胶囊里的隐藏小游戏：木鱼跑酷。
+"""胶囊同宽的木鱼横向窗口。
 
-彩蛋触发条件在 ``AgentAvatarButton``：1.2 秒内连点木鱼 20 次。
 窗口宽度跟当前胶囊一致，高度约为胶囊的八成，保证画面比例是原本就按
 这个高度画的，而不是把一条扁图硬压进去：
 - 白底、灰色虚线地面、像素仙人掌；
@@ -20,7 +19,7 @@ from PySide6.QtWidgets import QWidget
 
 
 class RunnerGame(QWidget):
-    """胶囊同宽、约八成高的长条跑酷窗。"""
+    """胶囊同宽、约八成高的横向窗口。"""
 
     closed = Signal()
 
@@ -35,7 +34,7 @@ class RunnerGame(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedSize(max(150, int(width)), max(44, int(height)))
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setWindowTitle("小二 · 木鱼跑酷")
+        self.setWindowTitle("小二 · 木鱼")
 
         self._rng = random.Random()
 

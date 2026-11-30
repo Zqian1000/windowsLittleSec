@@ -241,7 +241,7 @@ class HoverTip(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setFixedHeight(26)
 
-    def show_text(self, text: str, anchor: QPoint) -> None:
+    def show_text(self, text: str, anchor: QPoint, side: str = "center") -> None:
         self._text = text
         f = QFont(self.font())
         f.setPixelSize(11)
@@ -250,11 +250,16 @@ class HoverTip(QWidget):
         self.resize(w, 26)
         screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()
-        x = anchor.x() - w // 2
-        y = anchor.y()
+        if side == "right":
+            x, y = anchor.x() + 40, anchor.y() - self.height() // 2
+        elif side == "left":
+            x, y = anchor.x() - w - 40, anchor.y() - self.height() // 2
+        else:
+            x, y = anchor.x() - w // 2, anchor.y()
         x = max(geo.left() + 4, min(x, geo.right() - w - 4))
         if y + self.height() > geo.bottom():
             y = max(geo.top() + 4, anchor.y() - 32)
+        y = max(geo.top() + 4, y)
         self.move(x, y)
         self.show()
         self.raise_()
@@ -298,9 +303,14 @@ class GlyphButton(QPushButton):
         self._name = name or tip.split("：")[0].split("（")[0]
         self._alert = False
         self._hover = False
+        self._vertical = False
         self.setFixedSize(24, 24)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("")
+
+    def set_vertical(self, vertical: bool) -> None:
+        """竖排胶囊里悬停提示改到图标右侧，横排仍在下方。"""
+        self._vertical = bool(vertical)
 
     def set_alert(self, on: bool) -> None:
         if on == self._alert:
@@ -312,8 +322,12 @@ class GlyphButton(QPushButton):
         self._hover = True
         self.update()
         if self._name and self.isEnabled():
-            self.hovered.emit(
-                self._name, self.mapToGlobal(QPoint(self.width() // 2, self.height() + 2)))
+            if self._vertical:
+                anchor = self.mapToGlobal(self.rect().center())
+            else:
+                anchor = self.mapToGlobal(
+                    QPoint(self.width() // 2, self.height() + 2))
+            self.hovered.emit(self._name, anchor)
 
     def leaveEvent(self, _e) -> None:
         self._hover = False

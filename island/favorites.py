@@ -147,7 +147,7 @@ class FavoritesPanel(PopupCard):
         add_row = QHBoxLayout()
         add_row.setSpacing(7)
         self.input = QLineEdit()
-        self.input.setPlaceholderText("粘贴网址，或输入「名称 https://…」")
+        self.input.setPlaceholderText("网址，或「名称 https://example.com」")
         self.input.setFixedHeight(32)
         self.input.setStyleSheet(
             "QLineEdit{background:#2c2c2e;border:none;border-radius:8px;"
