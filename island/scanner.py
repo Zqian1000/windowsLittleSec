@@ -26,8 +26,9 @@ class ScannerWorker(QThread):
 
     BASE_ACCOUNTS_MS = 2000       # 窗口枚举的基础间隔
     BASE_UNREAD_MS = 300          # 红点采样基础节拍
+    IDLE_UNREAD_MS = 900          # 一直没有红点时最多放慢到 0.9s，省掉无谓截图
     MAX_ACCOUNTS_MS = 4000        # 枚举最多放慢到 4s（再慢展开面板就明显迟滞）
-    MAX_UNREAD_MS = 600           # 采样最多放慢到 0.6s（再慢就追不上系统托盘的红点）
+    MAX_UNREAD_MS = 600           # 耗时自适应时采样最多放慢到 0.6s
 
     def __init__(self, cfg: dict, watcher, parent=None) -> None:
         super().__init__(parent)
@@ -44,6 +45,8 @@ class ScannerWorker(QThread):
         self._stop = False
         self._accounts_t = 0.0
         self._good_rounds = 0
+        self._quiet_rounds = 0
+        self.unread_cost_slow = False
 
     # ---- 供界面线程读取 ----
 
@@ -57,6 +60,7 @@ class ScannerWorker(QThread):
                                int(self.accounts_ms * factor))
         self.unread_ms = min(self.MAX_UNREAD_MS,
                              int(self.unread_ms * factor))
+        self.unread_cost_slow = True
 
     # ---- 线程体 ----
 
@@ -134,7 +138,8 @@ class ScannerWorker(QThread):
                 self.last_emit_ms = (time.monotonic() - t_emit) * 1000.0
                 # 自适应：哪一路慢就只放慢哪一路，别把另一路一起拖下水；
                 # 连续快轮次再逐步收回基础节拍，不然一次卡顿会永久停在最慢。
-                self._adapt_pacing(poll_cost, enum_cost, rounds_total)
+                self._adapt_pacing(poll_cost, enum_cost, rounds_total,
+                                   any(unread.values()))
                 t_sleep = time.monotonic()
                 self.msleep(max(30, self.unread_ms - int(cost)))
                 self.last_sleep_ms = (time.monotonic() - t_sleep) * 1000.0
@@ -145,7 +150,7 @@ class ScannerWorker(QThread):
                 pass
 
     def _adapt_pacing(self, poll_cost: float, enum_cost: float,
-                      rounds_total: int) -> None:
+                      rounds_total: int, has_unread: bool = True) -> None:
         """按两路各自的耗时调速，并在连续快轮次里把节拍收回来。"""
         if rounds_total <= 3:
             return
@@ -156,17 +161,31 @@ class ScannerWorker(QThread):
             self._good_rounds = 0
         if poll_cost > max(120.0, self.unread_ms * 0.6):
             self.unread_ms = min(
-                self.MAX_UNREAD_MS,
+                self.IDLE_UNREAD_MS,
                 max(self.BASE_UNREAD_MS, int(self.unread_ms * 1.35)))
+            self.unread_cost_slow = True
             self._good_rounds = 0
         elif poll_cost < max(60.0, self.unread_ms * 0.35):
             self._good_rounds += 1
             if self._good_rounds >= 10:
-                self.unread_ms = max(self.BASE_UNREAD_MS,
-                                     int(self.unread_ms * 0.8))
+                # 没有红点时的降频结果不要被恢复逻辑拉回 300ms
+                if has_unread:
+                    self.unread_ms = max(self.BASE_UNREAD_MS,
+                                         int(self.unread_ms * 0.8))
+                self.unread_cost_slow = False
                 self.accounts_ms = max(self.BASE_ACCOUNTS_MS,
                                        int(self.accounts_ms * 0.85))
                 self._good_rounds = 0
+        # 一直没有红点时逐步降频，把 300ms 的截图节拍拉到 0.9s；
+        # 一旦出现红点立刻从空闲档收回到 0.6s 内，保证红点不迟钝。
+        if has_unread:
+            self._quiet_rounds = 0
+            self.unread_ms = min(self.unread_ms, self.MAX_UNREAD_MS)
+        else:
+            self._quiet_rounds += 1
+            if self._quiet_rounds >= 3:
+                self.unread_ms = min(self.IDLE_UNREAD_MS,
+                                     self.unread_ms + 60)
 
     def stop(self) -> None:
         self._stop = True

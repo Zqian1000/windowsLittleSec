@@ -1261,7 +1261,8 @@ class IslandBar(QWidget):
 
     def _log_pacing(self) -> None:
         """有哪一路刷新明显变慢就记一笔，换机器后查 perf.log 就知道卡在哪。"""
-        scanner_slow = (self.scanner.accounts_ms > 2000 or self.scanner.unread_ms > 300)
+        scanner_slow = (self.scanner.accounts_ms > 2000
+                        or self.scanner.unread_cost_slow)
         if not scanner_slow and not any(
                 t.max_cost_ms > 120 or t.interval() > t.base_interval
                 for t in self.paced_timers):

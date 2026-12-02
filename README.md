@@ -16,7 +16,7 @@ Windows 桌面悬浮条，参照灵动岛：收起态是贴着屏幕上沿的一
 
 ## 快速开始
 
-程序目录里的 `run.bat` 已指向本机 Python 环境，直接双击即可；`build.bat` 打包出 `dist\小二.exe`。
+程序目录里的 `run.bat` 已指向本机 Python 环境，直接双击即可；`build.bat` 打包出 `dist\小二\小二.exe`（onedir 模式，不会在 `%TEMP%` 里反复解压 130MB）。
 
 ## 数据目录
 

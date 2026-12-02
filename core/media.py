@@ -106,6 +106,8 @@ class MediaController:
     def __init__(self) -> None:
         self._state = MediaState()
         self._thread: Optional[threading.Thread] = None
+        self._fallback_thread: Optional[threading.Thread] = None
+        self._fallback_state: Optional[MediaState] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._commands: Optional[asyncio.Queue] = None
         self._stop = threading.Event()
@@ -134,6 +136,11 @@ class MediaController:
             return
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+        # 无 SMTC 会话时的兜底探测要枚举进程/窗口/音频会话，全是跨进程调用，
+        # 放在后台线程采样，界面线程只读快照（见 get_state）。
+        self._fallback_thread = threading.Thread(target=self._run_fallback,
+                                                 daemon=True)
+        self._fallback_thread.start()
 
     def stop(self) -> None:
         """退出时停掉后台循环。
@@ -157,63 +164,104 @@ class MediaController:
             pass
 
     def get_state(self) -> MediaState:
-        """SMTC 有会话就用它；没有就用播放器窗口标题 + 网易云接口兜底。"""
+        """界面线程只读快照：SMTC 优先；没有会话时读后台采好的兜底快照。
+
+        兜底探测（枚举进程/窗口、查询音频会话、读播放器进度线）全是跨进程
+        同步调用，放在界面线程会把 500ms 一次的刷新卡成上百毫秒，动画和交互
+        都会掉帧，因此统一交给 _run_fallback 在后台每 1 秒采样一次。
+        """
         state = self._state
         if state.has_session:
             # 系统会话也有 1 秒左右的更新延迟，刚点完的 1.2 秒内同样以点击结果为准
             from dataclasses import replace
             return replace(state, status=self._decide(state.status, True))
-        try:
-            if self._fallback is None:
-                from core.nowplaying import NowPlayingFallback
-                self._fallback = NowPlayingFallback()
-            if self._probe is None:
-                from core.audiostate import PlaybackProbe
-                self._probe = PlaybackProbe()
-            info = self._fallback.read()
-            if not info:
-                return state
-            spec, title, artist, hwnd = info
-            cover = self._fallback.cover(title, artist)
-            status = self._last_status
-            pid = _pid_of(hwnd)
-            if self._progress is None:
-                from core.progress import ProgressEstimator
-                from core.progressbar import BAR_SPECS, BarReader, MotionWatch
-                self._progress = ProgressEstimator()
-                spec_bar = BAR_SPECS.get(spec.key)
-                self._bar = BarReader(spec_bar) if spec_bar else None
-                self._motion = MotionWatch(self._bar) if self._bar else None
-            known = False
-            if pid:
-                # 标题只能说明"放的是哪首"，播放/暂停要看这个进程到底在不在走
-                playing = self._probe.is_playing(pid)
-                if playing is None and self._motion is not None:
-                    # 静音/状态读不准时，改看播放器窗口里的进度线动不动
-                    playing = self._motion.judge(hwnd, pid)
-                if playing is not None:
-                    known = True
-                    status = "playing" if playing else "paused"
-            status = self._decide(status, known)
-            # 没有系统时间轴：窗口露出进度线就读真实进度，读不到再按时间推算
-            key = f"{title}|{artist}"
-            position = self._progress.update(key, status == "playing")
-            duration = 0.0
-            if self._bar is not None and pid:
-                from core import lyrics as lyrics_mod
-                ratio = self._bar.read(hwnd, pid)
-                duration = lyrics_mod.cached_duration(title, artist)
-                if ratio is not None and duration > 0:
-                    # 暂停时读到的也是"停在哪"，恢复播放就能接着算
-                    position = self._progress.seek(ratio * duration, duration)
-            return MediaState(
-                title=title, artist=artist, album="", status=status,
-                has_session=True, cover=cover, cover_key=f"{title}|{artist}",
-                position=position, duration=duration, stamp=0.0, has_position=True,
-                playing_known=known,
-            )
-        except Exception:
+        snap = self._fallback_state
+        if snap is None:
             return state
+        # 后台快照只负责"测到了什么"，点击意图仍在界面线程合成，保证点完立刻响应
+        from dataclasses import replace
+        return replace(snap, status=self._decide(snap.status,
+                                                 snap.playing_known))
+
+    def _run_fallback(self) -> None:
+        """后台线程：无 SMTC 会话时持续采样，界面线程只读 _fallback_state。"""
+        com_ready = False
+        try:
+            import ctypes
+            ctypes.windll.ole32.CoInitialize(None)
+            com_ready = True
+        except Exception:
+            pass
+        try:
+            while not self._stop.is_set():
+                try:
+                    if self._state.has_session:
+                        self._fallback_state = None
+                    else:
+                        snap = self._probe_fallback()
+                        if snap is not None:
+                            self._fallback_state = snap
+                except Exception:
+                    # 探测失败时保留上一次快照，避免界面闪成"暂无音乐"
+                    pass
+                self._stop.wait(1.0)
+        finally:
+            if com_ready:
+                try:
+                    import ctypes
+                    ctypes.windll.ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _probe_fallback(self) -> Optional[MediaState]:
+        """播放器窗口标题 + 音频会话 + 进度线兜底（仅后台线程调用）。"""
+        if self._fallback is None:
+            from core.nowplaying import NowPlayingFallback
+            self._fallback = NowPlayingFallback()
+        if self._probe is None:
+            from core.audiostate import PlaybackProbe
+            self._probe = PlaybackProbe()
+        info = self._fallback.read()
+        if not info:
+            return MediaState(status="none", has_session=False)
+        spec, title, artist, hwnd = info
+        cover = self._fallback.cover(title, artist)
+        status = self._last_status
+        pid = _pid_of(hwnd)
+        if self._progress is None:
+            from core.progress import ProgressEstimator
+            from core.progressbar import BAR_SPECS, BarReader, MotionWatch
+            self._progress = ProgressEstimator()
+            spec_bar = BAR_SPECS.get(spec.key)
+            self._bar = BarReader(spec_bar) if spec_bar else None
+            self._motion = MotionWatch(self._bar) if self._bar else None
+        known = False
+        if pid:
+            # 标题只能说明"放的是哪首"，播放/暂停要看这个进程到底在不在走
+            playing = self._probe.is_playing(pid)
+            if playing is None and self._motion is not None:
+                # 静音/状态读不准时，改看播放器窗口里的进度线动不动
+                playing = self._motion.judge(hwnd, pid)
+            if playing is not None:
+                known = True
+                status = "playing" if playing else "paused"
+        # 没有系统时间轴：窗口露出进度线就读真实进度，读不到再按时间推算
+        key = f"{title}|{artist}"
+        position = self._progress.update(key, status == "playing")
+        duration = 0.0
+        if self._bar is not None and pid:
+            from core import lyrics as lyrics_mod
+            ratio = self._bar.read(hwnd, pid)
+            duration = lyrics_mod.cached_duration(title, artist)
+            if ratio is not None and duration > 0:
+                # 暂停时读到的也是"停在哪"，恢复播放就能接着算
+                position = self._progress.seek(ratio * duration, duration)
+        return MediaState(
+            title=title, artist=artist, album="", status=status,
+            has_session=True, cover=cover, cover_key=f"{title}|{artist}",
+            position=position, duration=duration, stamp=0.0, has_position=True,
+            playing_known=known,
+        )
 
     def _decide(self, measured: str, known: bool) -> str:
         """把"测出来的状态""用户刚点的意图""上次的判断"合成一个结果。
