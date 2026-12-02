@@ -361,8 +361,10 @@ class AgentAvatarButton(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("点一下敲木鱼：功德 +1")
         self._timer = QTimer(self)
+        # 只有抖动/按下时才跑；16ms 帧间隔必须用精确定时器，默认 CoarseTimer
+        # 在 Windows 上会落到 30ms 左右，抖起来发飘。
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._animate)
-        self._timer.start(40)
         self._fish = QPixmap(str(_asset_file("wooden_fish.png")))
         self._toast = MeritToast()
         self.clicked.connect(self._on_click)
@@ -375,13 +377,22 @@ class AgentAvatarButton(QPushButton):
             self._press = max(0.0, self._press - dt * 1.8)
         if self._jiggle_start and now - self._jiggle_start >= self._jiggle_dur:
             self._jiggle_start = 0.0
-            self._timer.setInterval(40)
         self.update()
+        if self._press <= 0.0 and not self._jiggle_start:
+            # 动画结束就停表，空闲时保持 0 唤醒，别再 25fps 空转重绘
+            self._timer.stop()
+
+    def _ensure_anim(self) -> None:
+        if not self._timer.isActive():
+            self._timer.setInterval(16)   # 抖动期间 60fps
+            self._timer.start()
 
     def _on_click(self) -> None:
         if not self._tap_sequence_enabled:
             # 竖排胶囊只保留敲木鱼本身，不累计快速点击
-            self._start_jiggle()
+            if not self._jiggle_start:
+                # 按下时已经在抖，松开不再重开一次，避免相位被拉回起点
+                self._start_jiggle()
             self._touch_merit()
             return
         now = time.monotonic()
@@ -394,7 +405,8 @@ class AgentAvatarButton(QPushButton):
             self._click_streak = 0
             self.tap_completed.emit()
             return
-        self._start_jiggle()
+        if not self._jiggle_start:
+            self._start_jiggle()
         self._touch_merit()
 
     def set_tap_sequence_enabled(self, enabled: bool) -> None:
@@ -404,7 +416,7 @@ class AgentAvatarButton(QPushButton):
 
     def _start_jiggle(self) -> None:
         self._jiggle_start = time.monotonic()
-        self._timer.setInterval(16)       # 抖动期间 60fps，抖完自动降回来
+        self._ensure_anim()
         self.update()
 
     def _touch_merit(self) -> None:
@@ -421,6 +433,8 @@ class AgentAvatarButton(QPushButton):
         if e.button() == Qt.LeftButton:
             # 按下的瞬间就抖，不等松开，手感更跟手
             self._start_jiggle()
+        else:
+            self._ensure_anim()
         self.update()
         super().mousePressEvent(e)
 

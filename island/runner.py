@@ -51,6 +51,7 @@ class RunnerGame(QWidget):
         self._obstacles: list[dict] = []
         self._last_tick = time.monotonic()
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)   # 16ms 用精确定时器，避免 30fps 抖动
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
 

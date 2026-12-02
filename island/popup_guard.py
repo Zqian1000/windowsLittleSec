@@ -65,12 +65,17 @@ class PopupGuard(QObject):
         self._mouse_timer = QTimer(self)
         self._mouse_timer.setInterval(50)      # 够快，正常点击不会漏
         self._mouse_timer.timeout.connect(self._check_click)
-        self._mouse_timer.start()
 
         self._focus_timer = QTimer(self)
         self._focus_timer.setInterval(250)
         self._focus_timer.timeout.connect(self._check_focus)
-        self._focus_timer.start()
+
+        # 高频两个表只在有浮层时跑；没浮层时用 300ms 的低频表盯着，
+        # 空闲唤醒从 24 次/秒降到 3.3 次/秒。
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(300)
+        self._watch_timer.timeout.connect(self._watch)
+        self._watch_timer.start()
 
     # ---- 规则 ----
     def _popups(self) -> list[QWidget]:
@@ -101,6 +106,19 @@ class PopupGuard(QObject):
     def dismiss(self) -> None:
         for w in self._popups():
             w.hide()
+
+    def _watch(self) -> None:
+        """低频巡检：有浮层才启动 50ms/250ms 两个高频表。"""
+        if self._refresh():
+            if not self._mouse_timer.isActive():
+                # 以浮层出现这一刻的前台为基线，避免拿旧前台误判成"切走了"
+                self._fg = _foreground_hwnd()
+                self._mouse_timer.start()
+                self._focus_timer.start()
+        elif self._mouse_timer.isActive():
+            self._mouse_timer.stop()
+            self._focus_timer.stop()
+            self._pressed = False
 
     def _check_click(self) -> None:
         down = bool(_user32.GetAsyncKeyState(LBUTTON) & 0x8000) or \
